@@ -330,19 +330,25 @@ function hillLayer(random: () => number, side: -1 | 1): THREE.Object3D {
     mesh.rotation.y = side * 0.12;
     mesh.castShadow = true;
     mesh.receiveShadow = true;
+    mesh.add(cutEdge(geometry, PAPER.roofGreen, 0.22));
     group.add(mesh);
   }
   return group;
 }
 
 function waveStrip(random: () => number): THREE.Object3D {
-  const length = 6 + random() * 14;
-  const geometry = new THREE.PlaneGeometry(length, 0.55 + random() * 0.5);
-  const mesh = new THREE.Mesh(geometry, cardMaterial(PAPER.paperWhite, { opacity: 0.85 }));
-  mesh.rotation.x = -Math.PI / 2;
-  mesh.position.set((random() * 2 - 1) * 40, 0.12, 0);
-  mesh.rotation.z = (random() * 2 - 1) * 0.2;
-  return mesh;
+  const group = new THREE.Group();
+  const count = 1 + Math.floor(random() * 3);
+  for (let i = 0; i < count; i += 1) {
+    const length = 7 + random() * 20;
+    const geometry = new THREE.PlaneGeometry(length, 0.7 + random() * 0.7);
+    const mesh = new THREE.Mesh(geometry, cardMaterial(PAPER.paperWhite, { opacity: 0.55 }));
+    mesh.rotation.x = -Math.PI / 2;
+    mesh.position.set((random() * 2 - 1) * 44, 0.1 + i * 0.02, (random() * 2 - 1) * 6);
+    mesh.rotation.z = (random() * 2 - 1) * 0.25;
+    group.add(mesh);
+  }
+  return group;
 }
 
 export type Harbour = {
@@ -379,7 +385,7 @@ export function createHarbour(seed: number): Harbour {
     return cloud;
   });
 
-  const waves = new Recycler<THREE.Object3D>(group, 18, 300, 40, (index) => waveStrip(randomFor(seed, index, 51)));
+  const waves = new Recycler<THREE.Object3D>(group, 13, 320, 40, (index) => waveStrip(randomFor(seed, index, 51)));
 
   const treesLeft = new Recycler<THREE.Object3D>(group, 9, 420, 60, (index) => {
     const random = randomFor(seed, index, 61);
@@ -536,62 +542,67 @@ export function buildMast(height: number): THREE.Group {
   return group;
 }
 
-/** A thermal: a stack of warm paper rings curling upward, read at a glance. */
+/** A thermal: warm chevrons climbing a soft column, read at a glance. */
 export function buildThermal(radius: number): { group: THREE.Group; animate: (time: number) => void } {
   const group = new THREE.Group();
-  const rings: THREE.Mesh[] = [];
-  for (let i = 0; i < 6; i += 1) {
-    const ring = new THREE.Mesh(
-      new THREE.TorusGeometry(radius * 0.55, 0.11, 5, 22),
-      cardMaterial(i % 2 === 0 ? "#F0CF96" : "#E4B979"),
-    );
-    ring.rotation.x = Math.PI / 2;
-    ring.rotation.z = i * 0.35;
-    ring.userData.base = i * 3.1;
-    group.add(ring);
-    rings.push(ring);
-  }
-  const chips: THREE.Mesh[] = [];
+  const arrows: THREE.Mesh[] = [];
+  const shape = new THREE.Shape();
+  shape.moveTo(-0.85, 0.3);
+  shape.lineTo(0, -0.2);
+  shape.lineTo(0.85, 0.3);
+  shape.lineTo(0.85, 0.55);
+  shape.lineTo(0, 0.05);
+  shape.lineTo(-0.85, 0.55);
+  shape.closePath();
+  const geometry = new THREE.ShapeGeometry(shape);
+
   for (let i = 0; i < 5; i += 1) {
-    const chip = new THREE.Mesh(new THREE.PlaneGeometry(0.5, 0.34), cardMaterial("#F7E3BC"));
-    chip.position.set((i - 2) * radius * 0.32, i * 2.6, (i % 2 === 0 ? 1 : -1) * 1.4);
-    group.add(chip);
-    chips.push(chip);
+    const arrow = new THREE.Mesh(geometry, cardMaterial(i % 2 === 0 ? "#F2CE96" : "#E8B878", { opacity: 0.75 }));
+    arrow.position.set((i % 2 === 0 ? -1 : 1) * radius * 0.22, i * 3.2, 0);
+    arrow.scale.setScalar(0.72);
+    arrow.rotation.z = Math.PI + (i % 2 === 0 ? -0.12 : 0.12);
+    group.add(arrow);
+    arrows.push(arrow);
   }
+
+  const base = new THREE.Mesh(
+    new THREE.CircleGeometry(radius * 0.75, 22),
+    new THREE.MeshBasicMaterial({ color: "#F4D9A8", transparent: true, opacity: 0.22, depthWrite: false }),
+  );
+  base.rotation.x = -Math.PI / 2;
+  base.position.y = 0.06;
+  group.add(base);
 
   return {
     group,
     animate: (time) => {
-      rings.forEach((ring) => {
-        const base = ring.userData.base as number;
-        const offset = (time * 2.2 + base) % 18.6;
-        ring.position.y = offset;
-        const fade = 1 - offset / 18.6;
-        ring.scale.setScalar(0.55 + fade * 0.5);
-      });
-      chips.forEach((chip, index) => {
-        const offset = (time * 1.7 + index * 3.4) % 15;
-        chip.position.y = offset;
-        chip.rotation.z = time * 1.6 + index;
+      arrows.forEach((arrow, index) => {
+        const offset = (time * 2.4 + index * 3.2) % 16;
+        arrow.position.y = offset;
+        const fade = 1 - offset / 16;
+        arrow.scale.setScalar(0.5 + fade * 0.6);
       });
     },
   };
 }
 
-/** Gust zone: three wind strips, pale and quick. */
+/** Gust zone: a few pale paper chevrons, the print a draught would make. */
 export function buildGust(): THREE.Group {
   const group = new THREE.Group();
+  const material = cardMaterial("#F7FCFE", { opacity: 0.8 });
   for (let i = 0; i < 4; i += 1) {
-    const points: THREE.Vector3[] = [];
-    for (let s = 0; s <= 10; s += 1) {
-      const t = s / 10;
-      points.push(new THREE.Vector3(0, t * 6, Math.sin(t * Math.PI * 2 + i) * 2.4));
-    }
-    const curve = new THREE.CatmullRomCurve3(points);
-    const geometry = new THREE.TubeGeometry(curve, 16, 0.1, 4, false);
-    const strip = new THREE.Mesh(geometry, cardMaterial("#EAF5FA"));
-    strip.position.x = (i - 1.5) * 2.4;
-    group.add(strip);
+    const shape = new THREE.Shape();
+    shape.moveTo(-1.1, 0.35);
+    shape.lineTo(0, -0.25);
+    shape.lineTo(1.1, 0.35);
+    shape.lineTo(1.1, 0.62);
+    shape.lineTo(0, 0.05);
+    shape.lineTo(-1.1, 0.62);
+    shape.closePath();
+    const chevron = new THREE.Mesh(new THREE.ShapeGeometry(shape), material);
+    chevron.position.set((i - 1.5) * 1.9, i * 1.6 - 2, 0);
+    chevron.rotation.z = -0.18;
+    group.add(chevron);
   }
   return group;
 }

@@ -289,6 +289,23 @@ export function buildGlider(plane: PlaneSpec): GliderModel {
     group.add(roundel);
   }
 
+  // The keel: a vertical card under the spine, so the paper plane reads as a
+  // folded three-dimensional dart and not a flat arrow from behind.
+  const keelShape = new THREE.Shape();
+  keelShape.moveTo(-2.0, 0);
+  keelShape.lineTo(-0.2, 0.05);
+  keelShape.lineTo(1.5, 0.9);
+  keelShape.lineTo(1.5, 1.05);
+  keelShape.lineTo(-0.1, 0.42);
+  keelShape.lineTo(-2.0, 0.3);
+  keelShape.closePath();
+  const keelGeometry = new THREE.ExtrudeGeometry(keelShape, { depth: 0.07, bevelEnabled: false });
+  keelGeometry.rotateY(Math.PI / 2);
+  keelGeometry.translate(-0.035, -0.05, 0);
+  const keel = new THREE.Mesh(keelGeometry, bodyMaterial);
+  keel.castShadow = false;
+  group.add(keel);
+
   left.position.set(0, 0.02, 0);
   right.position.set(0, 0.02, 0);
   group.add(left, right);
@@ -298,12 +315,14 @@ export function buildGlider(plane: PlaneSpec): GliderModel {
   nose.position.set(0, 0.02, -2.0);
   group.add(nose);
 
-  group.scale.setScalar(0.92);
+  group.scale.setScalar(0.98);
   group.traverse((child) => {
     const mesh = child as THREE.Mesh;
     if (mesh.isMesh) {
-      mesh.castShadow = true;
-      mesh.receiveShadow = true;
+      // The paper is small and high; a hard cast shadow on the water reads as
+      // a smudge, so the glider is lit but does not cast one.
+      mesh.castShadow = false;
+      mesh.receiveShadow = false;
     }
   });
 

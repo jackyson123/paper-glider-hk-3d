@@ -443,10 +443,10 @@ export class GameScene {
     const portrait = this.camera.aspect < 0.85;
     const targetY = this.gliderGroup.position.y;
     const targetX = this.gliderGroup.position.x;
-    const back = portrait ? 19 : 15.4;
-    const height = portrait ? 5.2 : 4.5;
+    const back = portrait ? 18.5 : 15.6;
+    const height = portrait ? 5.6 : 5;
     const desired = new THREE.Vector3(targetX * 0.62, targetY + height, back);
-    const look = new THREE.Vector3(targetX * 0.85, targetY + 1.1, -26);
+    const look = new THREE.Vector3(targetX * 0.85, targetY + 0.6, -28);
     const damp = Math.min(1, dt * (this.phase === "idle" ? 3 : 7));
     this.cameraPos.lerp(desired, damp);
     this.cameraLook.lerp(look, damp);
@@ -484,7 +484,9 @@ export class GameScene {
     const liveGates = new Set<number>();
     for (const gate of world.gates) {
       const z = -(gate.z - travel);
-      if (z > 60 || z < -360) continue;
+      // The camera sits about 16 units behind the plane: anything nearer than
+      // that would fill the view with the inside of a ring.
+      if (z > 7 || z < -360) continue;
       liveGates.add(gate.id);
       let view = this.gateViews.get(gate.id);
       if (!view) {
@@ -527,7 +529,7 @@ export class GameScene {
     const liveThermals = new Set<number>();
     for (const zone of world.thermals) {
       const z = -(zone.z - travel);
-      if (z > 40 || z < -320) continue;
+      if (z > 6 || z < -320) continue;
       liveThermals.add(zone.id);
       let view = this.thermalViews.get(zone.id);
       if (!view) {
@@ -555,7 +557,7 @@ export class GameScene {
     const liveGusts = new Set<number>();
     for (const obstacle of world.obstacles) {
       const z = -(obstacle.z - travel);
-      if (z > 40 || z < -320) continue;
+      if (z > 6 || z < -320) continue;
       if (obstacle.kind === "gull") {
         liveGulls.add(obstacle.id);
         let view = this.gullViews.get(obstacle.id);
@@ -588,7 +590,8 @@ export class GameScene {
           this.gustViews.set(obstacle.id, view);
         }
         view.position.set(obstacle.x, obstacle.y - 3, z);
-        view.rotation.y += dt * 1.4;
+        view.rotation.y = Math.PI;
+        view.rotation.z = 0.12;
       }
     }
     for (const [id, view] of this.gullViews) {
@@ -611,7 +614,7 @@ export class GameScene {
     const liveMarks = new Set<number>();
     for (const mark of world.landmarks) {
       const z = -(mark.z - travel);
-      if (z > 240 || z < -220) continue;
+      if (z > 10 || z < -220) continue;
       liveMarks.add(mark.id);
       let view = this.landmarkViews.get(mark.id);
       if (!view) {
