@@ -35,12 +35,13 @@
     "**/*.ts",
     "**/*.tsx",
     ".next-10/types/**/*.ts",
+    ".next-11/types/**/*.ts",
     ".next-7/types/**/*.ts",
     ".next-8/types/**/*.ts",
     ".next-9/types/**/*.ts",
     ".next/types/**/*.ts",
     "next-env.d.ts",
-    ".next-11/types/**/*.ts"
+    ".next-12/types/**/*.ts"
   ],
   "exclude": [
     "node_modules"

@@ -162,13 +162,22 @@ export default function TitleScreen({
                   </button>
                 ))}
               </div>
+
+              <div className="paper-flat mt-2.5 rounded-xl px-3 py-2.5">
+                <div className="text-[9px] font-bold tracking-[0.2em] text-[var(--ink-faint)]">一分鐘上手</div>
+                <ul className="mt-1.5 space-y-1 text-[10.5px] leading-snug text-[var(--ink-soft)]">
+                  <li>① 按住畫面或 Space 蓄力，放手起飛</li>
+                  <li>② 拖住控制高低左右，穿金環儲連環倍數</li>
+                  <li>③ 飛過兩岸地標會彈起，自動記入圖鑑</li>
+                </ul>
+              </div>
             </section>
           </div>
 
           <div className="mt-3.5 flex flex-col gap-2 border-t border-dashed border-[var(--line)] pt-3 sm:mt-5 sm:flex-row sm:items-center sm:gap-3 sm:pt-4">
             <div className="flex items-center gap-2.5 sm:w-[190px]">
               <PlaneIcon className="h-6 w-6 text-[var(--ink)] sm:h-7 sm:w-7" />
-              <div>
+              <div className="whitespace-nowrap">
                 <div className="text-[9px] font-bold tracking-widest text-[var(--ink-faint)]">今次航程最佳</div>
                 <div className="num text-[15px] font-bold leading-tight sm:text-[16px]">
                   {bestForMode > 0 ? bestForMode.toLocaleString("en-HK") : "—"}
@@ -179,6 +188,7 @@ export default function TitleScreen({
                 className="btn btn-ghost ml-auto px-2 py-1.5 text-[10px] sm:px-3 sm:py-2 sm:text-[11px]"
                 onClick={onCodex}
                 data-testid="title-codex"
+                style={{ whiteSpace: "nowrap" }}
               >
                 <BookIcon className="h-3.5 w-3.5" /> 地標圖鑑
               </button>
