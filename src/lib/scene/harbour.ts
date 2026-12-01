@@ -13,9 +13,10 @@ function randomFor(seed: number, index: number, salt: number): () => number {
   return mulberry32(hashSeed(seed, index, salt));
 }
 
-/** A deterministic row of props that follows the flight and recycles behind it. */
+// A deterministic row of props that follows the flight.
 export class Recycler<T extends THREE.Object3D> {
   private items = new Map<number, T>();
+  private free: T[] = [];
 
   constructor(
     private readonly parent: THREE.Object3D,
@@ -23,6 +24,7 @@ export class Recycler<T extends THREE.Object3D> {
     private readonly ahead: number,
     private readonly behind: number,
     private readonly make: (index: number) => T | null,
+    private readonly skip?: (index: number) => boolean,
   ) {}
 
   update(travel: number): void {
@@ -32,11 +34,18 @@ export class Recycler<T extends THREE.Object3D> {
       if (index < first - 1 || index > last + 1) {
         this.parent.remove(item);
         this.items.delete(index);
+        this.free.push(item);
       }
     }
     for (let index = first; index <= last; index += 1) {
       if (this.items.has(index)) continue;
-      const item = this.make(index);
+      if (this.skip?.(index)) continue;
+      let item: T | null;
+      if (this.free.length > 0) {
+        item = this.free.pop() ?? null;
+      } else {
+        item = this.make(index);
+      }
       if (!item) continue;
       item.position.z = -(index * this.spacing - travel);
       this.parent.add(item);
@@ -387,20 +396,34 @@ export function createHarbour(seed: number): Harbour {
 
   const waves = new Recycler<THREE.Object3D>(group, 13, 320, 40, (index) => waveStrip(randomFor(seed, index, 51)));
 
-  const treesLeft = new Recycler<THREE.Object3D>(group, 9, 420, 60, (index) => {
-    const random = randomFor(seed, index, 61);
-    if (random() < 0.35) return null;
-    const tree = paperTree(random);
-    tree.position.set(-1 * (48.5 + random() * 6), 1.4, (random() - 0.5) * 6);
-    return tree;
-  });
-  const treesRight = new Recycler<THREE.Object3D>(group, 9, 420, 60, (index) => {
-    const random = randomFor(seed, index, 62);
-    if (random() < 0.35) return null;
-    const tree = paperTree(random);
-    tree.position.set(48.5 + random() * 6, 1.4, (random() - 0.5) * 6);
-    return tree;
-  });
+  const treesLeft = new Recycler<THREE.Object3D>(
+    group,
+    9,
+    420,
+    60,
+    (index) => {
+      const random = randomFor(seed, index, 61);
+      random();
+      const tree = paperTree(random);
+      tree.position.set(-1 * (48.5 + random() * 6), 1.4, (random() - 0.5) * 6);
+      return tree;
+    },
+    (index) => randomFor(seed, index, 61)() < 0.35,
+  );
+  const treesRight = new Recycler<THREE.Object3D>(
+    group,
+    9,
+    420,
+    60,
+    (index) => {
+      const random = randomFor(seed, index, 62);
+      random();
+      const tree = paperTree(random);
+      tree.position.set(48.5 + random() * 6, 1.4, (random() - 0.5) * 6);
+      return tree;
+    },
+    (index) => randomFor(seed, index, 62)() < 0.35,
+  );
 
   const boats = new Recycler<THREE.Object3D>(group, 110, 520, 120, (index) => {
     const random = randomFor(seed, index, 71);
@@ -513,7 +536,9 @@ export function buildGull(): { group: THREE.Group; left: THREE.Mesh; right: THRE
 }
 
 /** A ferry mast: hull plus a pole you do not want to meet. */
-export function buildMast(height: number): THREE.Group {
+export type MastView = { group: THREE.Group; setHeight: (height: number) => void };
+
+export function buildMast(height: number): MastView {
   const group = new THREE.Group();
   const hull = new THREE.Mesh(new THREE.BoxGeometry(7, 1.6, 3.2), cardMaterial("#F0E8D6"));
   hull.position.y = 0.8;
@@ -524,22 +549,33 @@ export function buildMast(height: number): THREE.Group {
   trim.position.y = 0.35;
   group.add(trim);
 
-  const pole = new THREE.Mesh(new THREE.BoxGeometry(0.55, height, 0.55), cardMaterial(PAPER.inkSoft));
-  pole.position.y = height / 2;
+  // One unit tall, scaled to the mast's height, so a recycled mast can be
+  // any height without building new geometry.
+  const pole = new THREE.Mesh(new THREE.BoxGeometry(0.55, 1, 0.55), cardMaterial(PAPER.inkSoft));
   pole.castShadow = true;
   group.add(pole);
 
+  const bars: THREE.Mesh[] = [];
   for (let i = 0; i < 3; i += 1) {
     const bar = new THREE.Mesh(new THREE.BoxGeometry(2.4, 0.22, 0.22), cardMaterial(PAPER.gold));
-    bar.position.y = height * (0.55 + i * 0.14);
+    bars.push(bar);
     group.add(bar);
   }
 
   const flag = new THREE.Mesh(new THREE.BoxGeometry(1.4, 0.8, 0.08), cardMaterial("#E0573D"));
-  flag.position.set(0.85, height - 0.6, 0);
   group.add(flag);
 
-  return group;
+  const setHeight = (next: number) => {
+    pole.scale.y = next;
+    pole.position.y = next / 2;
+    bars.forEach((bar, index) => {
+      bar.position.y = next * (0.55 + index * 0.14);
+    });
+    flag.position.set(0.85, next - 0.6, 0);
+  };
+  setHeight(height);
+
+  return { group, setHeight };
 }
 
 /** A thermal: warm chevrons climbing a soft column, read at a glance. */

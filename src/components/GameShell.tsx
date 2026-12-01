@@ -127,6 +127,7 @@ export default function GameShell() {
       launch: (power: number) => scene.launchAt(power),
       setKey: (code: string, down: boolean) => scene.setKey(code, down),
       advance: (seconds: number) => scene.advance(seconds),
+      sample: () => scene.sampleFrame(),
     };
     return () => {
       window.removeEventListener("resize", onResize);

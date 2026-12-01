@@ -11,10 +11,11 @@ import {
   buildMast,
   buildThermal,
   type Harbour,
+  type MastView,
 } from "./harbour";
-import { buildLandmark, isFloating, isSpanning } from "./landmarks";
+import { buildLandmark, isFloating, isSpanning, type LandmarkModel } from "./landmarks";
 import { buildGlider, type GliderModel } from "./planes";
-import { cardMaterial } from "./paper";
+import { cardMaterial, disposeObject } from "./paper";
 import { PaperSound } from "./audio";
 
 export type ScenePhase = "idle" | "ready" | "flying" | "over";
@@ -27,10 +28,35 @@ export type SceneCallbacks = {
 };
 
 type GateView = { group: THREE.Group; flags: THREE.Object3D[]; resolved: "hit" | "miss" | null };
-type LandmarkView = { pivot: THREE.Group; progress: number; revealed: boolean; spans: boolean; landmarkId: LandmarkId };
+type LandmarkView = {
+  pivot: THREE.Group;
+  model: LandmarkModel;
+  progress: number;
+  revealed: boolean;
+  spans: boolean;
+  landmarkId: LandmarkId;
+};
+type ThermalView = { group: THREE.Group; animate: (time: number) => void };
+type GullView = { group: THREE.Group; left: THREE.Mesh; right: THREE.Mesh };
 type Particle = { mesh: THREE.Mesh; velocity: THREE.Vector3; life: number; spin: THREE.Vector3 };
 
+/** Stats of one freshly rendered frame, for the end-to-end regression tests. */
+export type FrameSample = {
+  /** Mean luminance, 0-255. */
+  mean: number;
+  /** Fraction of pixels that are near-white, 0-1. */
+  white: number;
+  /** How many distinct quantised colours the frame holds. */
+  colours: number;
+  /** True when any camera, glider or flight transform has gone non-finite. */
+  nan: boolean;
+  /** Where the pixels came from: the real canvas, or the fallback target. */
+  source: "canvas" | "target";
+};
+
 const LAND_Y = 1.4;
+const PARTICLE_GEOMETRY = new THREE.PlaneGeometry(0.34, 0.24);
+const GATE_MISS_MATERIAL = cardMaterial("#B9B2A4");
 
 export class GameScene {
   private host: HTMLElement;
@@ -62,12 +88,26 @@ export class GameScene {
 
   private gateViews = new Map<number, GateView>();
   private landmarkViews = new Map<number, LandmarkView>();
-  private thermalViews = new Map<number, THREE.Group>();
-  private gullViews = new Map<number, { group: THREE.Group; left: THREE.Mesh; right: THREE.Mesh }>();
-  private mastViews = new Map<number, THREE.Group>();
+  private thermalViews = new Map<number, ThermalView>();
+  private gullViews = new Map<number, GullView>();
+  private mastViews = new Map<number, MastView>();
   private gustViews = new Map<number, THREE.Group>();
   private particles: Particle[] = [];
 
+  // Every prop that leaves the view goes back into a pool instead of being
+  // thrown away: an endless course must not keep creating geometries, or the
+  // phone's GPU runs out of memory and the canvas dies.
+  private gatePool: GateView[] = [];
+  private thermalPool: ThermalView[] = [];
+  private gullPool: GullView[] = [];
+  private mastPool: MastView[] = [];
+  private gustPool: THREE.Group[] = [];
+  private landmarkPool = new Map<LandmarkId, LandmarkModel[]>();
+  private pivotPool: THREE.Group[] = [];
+
+  private contextLost = false;
+  private renderErrors = 0;
+  private probeTarget: THREE.WebGLRenderTarget | null = null;
   private keyLight: THREE.DirectionalLight;
   private snapshotTimer = 0;
   private attractTravel = 0;
@@ -83,14 +123,7 @@ export class GameScene {
     this.muted = muted;
     this.sound = new PaperSound(muted);
 
-    this.renderer = new THREE.WebGLRenderer({ antialias: true, alpha: false, powerPreference: "high-performance" });
-    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.5));
-    this.renderer.shadowMap.enabled = true;
-    this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
-    this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    this.renderer.toneMappingExposure = 0.98;
-    this.renderer.outputColorSpace = THREE.SRGBColorSpace;
-    host.appendChild(this.renderer.domElement);
+    this.renderer = this.createRenderer();
 
     this.camera = new THREE.PerspectiveCamera(60, 1, 0.5, 2600);
     this.scene.fog = new THREE.Fog(0xe8f1f3, 300, 1050);
@@ -127,9 +160,74 @@ export class GameScene {
     this.gliderGroup.position.set(0, 22, 0);
     this.scene.add(this.gliderGroup);
 
+    this.attachContextLoss();
     this.attachInput();
     this.resize();
     this.loop();
+  }
+
+  private createRenderer(): THREE.WebGLRenderer {
+    const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: false, powerPreference: "high-performance" });
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.5));
+    renderer.shadowMap.enabled = true;
+    renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    renderer.toneMappingExposure = 0.98;
+    renderer.outputColorSpace = THREE.SRGBColorSpace;
+    this.host.appendChild(renderer.domElement);
+    return renderer;
+  }
+
+  // A phone can drop the WebGL context at any time (GPU reset, memory pressure,
+  // switching apps). Without a listener the canvas is left blank for good, so
+  // the run is lost behind a white screen. Three re-uploads the scene when the
+  // context comes back; if it never does, we build a fresh renderer.
+  private attachContextLoss(): void {
+    this.renderer.domElement.addEventListener("webglcontextlost", this.onContextLost, false);
+    this.renderer.domElement.addEventListener("webglcontextrestored", this.onContextRestored, false);
+  }
+
+  private onContextLost = (event: Event): void => {
+    event.preventDefault();
+    this.contextLost = true;
+    window.setTimeout(() => {
+      if (!this.disposed && this.contextLost) this.recreateRenderer();
+    }, 2500);
+  };
+
+  private onContextRestored = (): void => {
+    this.contextLost = false;
+    this.renderer.shadowMap.needsUpdate = true;
+    this.resize();
+  };
+
+  private recreateRenderer(): void {
+    if (this.disposed || !this.contextLost) return;
+    const previous = this.renderer;
+    this.detachInput();
+    // Free the dead context before asking for a new one: mobile GPUs are short
+    // of context slots and a second context next to a broken one can fail.
+    try {
+      previous.dispose();
+    } catch {
+      // A dead context cannot always be disposed; the canvas is gone either way.
+    }
+    try {
+      this.renderer = this.createRenderer();
+    } catch {
+      // The GPU is not ready to give a context back yet; try again shortly.
+      this.renderer = previous;
+      this.attachInput();
+      window.setTimeout(() => {
+        if (!this.disposed && this.contextLost) this.recreateRenderer();
+      }, 2500);
+      return;
+    }
+    previous.domElement.remove();
+    this.attachContextLoss();
+    this.attachInput();
+    this.resize();
+    this.contextLost = false;
   }
 
   // ---------------------------------------------------------------- lifecycle
@@ -138,6 +236,11 @@ export class GameScene {
     this.clearWorldViews();
     this.planeId = options.planeId;
     this.gliderGroup.remove(this.glider.group);
+    // The previous fold is never seen again; release its cards.
+    this.glider.group.traverse((child) => {
+      const mesh = child as THREE.Mesh;
+      if (mesh.geometry) mesh.geometry.dispose();
+    });
     this.glider = buildGlider(planeById(options.planeId));
     this.gliderGroup.add(this.glider.group);
     this.gliderGroup.rotation.set(0, 0, 0);
@@ -183,10 +286,30 @@ export class GameScene {
     this.disposed = true;
     cancelAnimationFrame(this.raf);
     this.detachInput();
+    this.renderer.domElement.removeEventListener("webglcontextlost", this.onContextLost);
+    this.renderer.domElement.removeEventListener("webglcontextrestored", this.onContextRestored);
     this.clearWorldViews();
+    this.releasePools();
     this.sound.dispose();
     this.renderer.dispose();
     this.renderer.domElement.remove();
+  }
+
+  /** Drop the pooled props once, when the whole scene is going away. */
+  private releasePools(): void {
+    for (const view of this.gatePool) disposeObject(view.group);
+    for (const view of this.thermalPool) disposeObject(view.group);
+    for (const view of this.gullPool) disposeObject(view.group);
+    for (const view of this.mastPool) disposeObject(view.group);
+    for (const view of this.gustPool) disposeObject(view);
+    for (const models of this.landmarkPool.values()) models.forEach((model) => disposeObject(model.group));
+    this.gatePool = [];
+    this.thermalPool = [];
+    this.gullPool = [];
+    this.mastPool = [];
+    this.gustPool = [];
+    this.landmarkPool.clear();
+    this.pivotPool = [];
   }
 
   private setPhase(phase: ScenePhase): void {
@@ -372,18 +495,37 @@ export class GameScene {
     };
   }
 
+  private renderFrame(): void {
+    if (this.contextLost) return;
+    try {
+      this.renderer.render(this.scene, this.camera);
+      this.renderErrors = 0;
+    } catch {
+      // A frame that throws (a dead context, a shader the driver refused) must
+      // not freeze the game behind a half-cleared canvas: rebuild and go on.
+      this.renderErrors += 1;
+      if (this.renderErrors >= 2) {
+        this.renderErrors = 0;
+        this.contextLost = true;
+        this.recreateRenderer();
+      }
+    }
+  }
+
   private loop = (): void => {
     if (this.disposed) return;
     this.raf = requestAnimationFrame(this.loop);
     const raw = this.clock.getDelta();
     const dt = Math.min(Math.max(raw, 0), 0.05);
     if (this.paused) {
-      this.renderer.render(this.scene, this.camera);
+      this.renderFrame();
       return;
     }
     this.time += dt;
     this.update(dt);
-    this.renderer.render(this.scene, this.camera);
+    // While the context is gone every GL call is a no-op; the browser restores
+    // it (or the scene rebuilds the renderer) and drawing resumes by itself.
+    this.renderFrame();
   };
 
   private update(dt: number): void {
@@ -490,9 +632,8 @@ export class GameScene {
       liveGates.add(gate.id);
       let view = this.gateViews.get(gate.id);
       if (!view) {
-        const built = buildGate();
-        this.scene.add(built.group);
-        view = { group: built.group, flags: built.flags, resolved: null };
+        view = this.takeGate();
+        this.scene.add(view.group);
         this.gateViews.set(gate.id, view);
       }
       view.group.position.set(gate.x, gate.y, z);
@@ -505,16 +646,15 @@ export class GameScene {
           this.burst(new THREE.Vector3(gate.x, gate.y, z), GATE_COLOR, 12);
           this.scene.remove(view.group);
           this.gateViews.delete(gate.id);
+          view.resolved = null;
+          view.group.rotation.z = 0;
+          this.gatePool.push(view);
           liveGates.delete(gate.id);
           continue;
         }
         view.group.traverse((child) => {
           const mesh = child as THREE.Mesh;
-          if (mesh.isMesh && mesh.material instanceof THREE.MeshStandardMaterial) {
-            const ghost = mesh.material.clone();
-            ghost.color.set("#B9B2A4");
-            mesh.material = ghost;
-          }
+          if (mesh.isMesh) mesh.material = GATE_MISS_MATERIAL;
         });
         view.group.rotation.z = Math.PI * 0.16;
       }
@@ -523,6 +663,9 @@ export class GameScene {
       if (liveGates.has(id)) continue;
       this.scene.remove(view.group);
       this.gateViews.delete(id);
+      view.resolved = null;
+      view.group.rotation.z = 0;
+      this.gatePool.push(view);
     }
 
     // Thermals
@@ -533,22 +676,19 @@ export class GameScene {
       liveThermals.add(zone.id);
       let view = this.thermalViews.get(zone.id);
       if (!view) {
-        const built = buildThermal(zone.radius);
-        built.group.position.set(zone.x, Math.max(1, zone.y - 11), z);
-        built.group.userData.animate = built.animate;
-        this.scene.add(built.group);
-        view = built.group;
+        view = this.thermalPool.pop() ?? buildThermal(zone.radius);
+        this.scene.add(view.group);
         this.thermalViews.set(zone.id, view);
       }
-      view.position.set(zone.x, Math.max(1, zone.y - 11), z);
-      view.rotation.y += dt * 0.25;
-      const animate = view.userData.animate as ((time: number) => void) | undefined;
-      animate?.(this.time);
+      view.group.position.set(zone.x, Math.max(1, zone.y - 11), z);
+      view.group.rotation.y += dt * 0.25;
+      view.animate(this.time);
     }
     for (const [id, view] of this.thermalViews) {
       if (liveThermals.has(id)) continue;
-      this.scene.remove(view);
+      this.scene.remove(view.group);
       this.thermalViews.delete(id);
+      this.thermalPool.push(view);
     }
 
     // Obstacles
@@ -562,9 +702,8 @@ export class GameScene {
         liveGulls.add(obstacle.id);
         let view = this.gullViews.get(obstacle.id);
         if (!view) {
-          const built = buildGull();
-          this.scene.add(built.group);
-          view = built;
+          view = this.gullPool.pop() ?? buildGull();
+          this.scene.add(view.group);
           this.gullViews.set(obstacle.id, view);
         }
         view.group.position.set(obstacle.x + gullOffset(obstacle, travel), obstacle.y, z);
@@ -576,16 +715,17 @@ export class GameScene {
         liveMasts.add(obstacle.id);
         let view = this.mastViews.get(obstacle.id);
         if (!view) {
-          view = buildMast(obstacle.height);
-          this.scene.add(view);
+          view = this.mastPool.pop() ?? buildMast(obstacle.height);
+          this.scene.add(view.group);
           this.mastViews.set(obstacle.id, view);
         }
-        view.position.set(obstacle.x, 0, z);
+        view.setHeight(obstacle.height);
+        view.group.position.set(obstacle.x, 0, z);
       } else {
         liveGusts.add(obstacle.id);
         let view = this.gustViews.get(obstacle.id);
         if (!view) {
-          view = buildGust();
+          view = this.gustPool.pop() ?? buildGust();
           this.scene.add(view);
           this.gustViews.set(obstacle.id, view);
         }
@@ -598,16 +738,19 @@ export class GameScene {
       if (liveGulls.has(id)) continue;
       this.scene.remove(view.group);
       this.gullViews.delete(id);
+      this.gullPool.push(view);
     }
     for (const [id, view] of this.mastViews) {
       if (liveMasts.has(id)) continue;
-      this.scene.remove(view);
+      this.scene.remove(view.group);
       this.mastViews.delete(id);
+      this.mastPool.push(view);
     }
     for (const [id, view] of this.gustViews) {
       if (liveGusts.has(id)) continue;
       this.scene.remove(view);
       this.gustViews.delete(id);
+      this.gustPool.push(view);
     }
 
     // Landmarks
@@ -618,22 +761,8 @@ export class GameScene {
       liveMarks.add(mark.id);
       let view = this.landmarkViews.get(mark.id);
       if (!view) {
-        const built = buildLandmark(mark.landmarkId);
-        const pivot = new THREE.Group();
-        const spans = isSpanning(mark.landmarkId);
-        const floating = isFloating(mark.landmarkId);
-        pivot.add(built.group);
-        pivot.position.set(spans ? 0 : mark.x, floating ? 0 : LAND_Y, z);
-        pivot.rotation.x = -Math.PI / 2;
-        this.scene.add(pivot);
-        view = { pivot, progress: 0, revealed: mark.revealed, spans, landmarkId: mark.landmarkId };
+        view = this.takeLandmark(mark.landmarkId, mark.x, mark.revealed, z);
         this.landmarkViews.set(mark.id, view);
-        if (built.spin.length > 0) {
-          pivot.userData.spin = built.spin;
-        }
-        if (built.bob.length > 0) {
-          pivot.userData.bob = built.bob;
-        }
       }
       view.pivot.position.z = z;
       if (!view.spans) view.pivot.position.x = mark.x;
@@ -645,22 +774,54 @@ export class GameScene {
         const overshoot = Math.sin(p * Math.PI * 2.2) * (1 - p) * 0.16;
         view.pivot.rotation.x = -Math.PI / 2 * (1 - eased) - overshoot;
       }
-      const spin = view.pivot.userData.spin as { object: THREE.Object3D; speed: number }[] | undefined;
-      if (spin) spin.forEach((item) => (item.object.rotation.z += dt * item.speed));
-      const bob = view.pivot.userData.bob as THREE.Object3D[] | undefined;
-      if (bob) {
-        bob.forEach((item) => {
-          item.position.y = Math.sin(this.time * 1.1 + mark.id) * 0.22;
-        });
-      }
+      view.model.spin.forEach((item) => (item.object.rotation.z += dt * item.speed));
+      view.model.bob.forEach((item) => {
+        item.position.y = Math.sin(this.time * 1.1 + mark.id) * 0.22;
+      });
     }
     for (const [id, view] of this.landmarkViews) {
       if (liveMarks.has(id)) continue;
       this.scene.remove(view.pivot);
       this.landmarkViews.delete(id);
+      view.pivot.remove(view.model.group);
+      const pool = this.landmarkPool.get(view.landmarkId);
+      if (pool) pool.push(view.model);
+      else this.landmarkPool.set(view.landmarkId, [view.model]);
+      this.pivotPool.push(view.pivot);
     }
 
     this.updateParticles(dt);
+  }
+
+  private takeGate(): GateView {
+    const pooled = this.gatePool.pop();
+    if (pooled) {
+      pooled.group.traverse((child) => {
+        const mesh = child as THREE.Mesh;
+        if (mesh.isMesh && mesh.userData.baseMaterial) mesh.material = mesh.userData.baseMaterial as THREE.Material;
+      });
+      return pooled;
+    }
+    const built = buildGate();
+    built.group.traverse((child) => {
+      const mesh = child as THREE.Mesh;
+      if (mesh.isMesh) mesh.userData.baseMaterial = mesh.material;
+    });
+    return { group: built.group, flags: built.flags, resolved: null };
+  }
+
+  private takeLandmark(id: LandmarkId, x: number, revealed: boolean, z: number): LandmarkView {
+    const spans = isSpanning(id);
+    const floating = isFloating(id);
+    const pool = this.landmarkPool.get(id);
+    let model = pool?.pop();
+    if (!model) model = buildLandmark(id);
+    const pivot = this.pivotPool.pop() ?? new THREE.Group();
+    pivot.add(model.group);
+    pivot.position.set(spans ? 0 : x, floating ? 0 : LAND_Y, z);
+    pivot.rotation.set(-Math.PI / 2, 0, 0);
+    this.scene.add(pivot);
+    return { pivot, model, progress: 0, revealed, spans, landmarkId: id };
   }
 
   private stampUnlock(id: LandmarkId): void {
@@ -677,7 +838,7 @@ export class GameScene {
   private burst(position: THREE.Vector3, colour: string, count: number): void {
     const material = cardMaterial(colour);
     for (let i = 0; i < count; i += 1) {
-      const mesh = new THREE.Mesh(new THREE.PlaneGeometry(0.34, 0.24), material);
+      const mesh = new THREE.Mesh(PARTICLE_GEOMETRY, material);
       mesh.position.copy(position);
       mesh.rotation.set(Math.random() * 3, Math.random() * 3, Math.random() * 3);
       this.scene.add(mesh);
@@ -718,18 +879,42 @@ export class GameScene {
   }
 
   private clearWorldViews(): void {
-    for (const view of this.gateViews.values()) this.scene.remove(view.group);
-    for (const view of this.landmarkViews.values()) this.scene.remove(view.pivot);
-    for (const view of this.thermalViews.values()) this.scene.remove(view);
-    for (const view of this.gullViews.values()) this.scene.remove(view.group);
-    for (const view of this.mastViews.values()) this.scene.remove(view);
-    for (const view of this.gustViews.values()) this.scene.remove(view);
-    this.gateViews.clear();
-    this.landmarkViews.clear();
-    this.thermalViews.clear();
-    this.gullViews.clear();
-    this.mastViews.clear();
-    this.gustViews.clear();
+    for (const [id, view] of this.gateViews) {
+      this.scene.remove(view.group);
+      this.gateViews.delete(id);
+      view.resolved = null;
+      view.group.rotation.z = 0;
+      this.gatePool.push(view);
+    }
+    for (const [id, view] of this.landmarkViews) {
+      this.scene.remove(view.pivot);
+      this.landmarkViews.delete(id);
+      view.pivot.remove(view.model.group);
+      const pool = this.landmarkPool.get(view.landmarkId);
+      if (pool) pool.push(view.model);
+      else this.landmarkPool.set(view.landmarkId, [view.model]);
+      this.pivotPool.push(view.pivot);
+    }
+    for (const [id, view] of this.thermalViews) {
+      this.scene.remove(view.group);
+      this.thermalViews.delete(id);
+      this.thermalPool.push(view);
+    }
+    for (const [id, view] of this.gullViews) {
+      this.scene.remove(view.group);
+      this.gullViews.delete(id);
+      this.gullPool.push(view);
+    }
+    for (const [id, view] of this.mastViews) {
+      this.scene.remove(view.group);
+      this.mastViews.delete(id);
+      this.mastPool.push(view);
+    }
+    for (const [id, view] of this.gustViews) {
+      this.scene.remove(view);
+      this.gustViews.delete(id);
+      this.gustPool.push(view);
+    }
     this.particles.forEach((particle) => this.scene.remove(particle.mesh));
     this.particles = [];
   }
@@ -767,6 +952,10 @@ export class GameScene {
     charge: number;
     calls: number;
     triangles: number;
+    geometries: number;
+    textures: number;
+    programs: number;
+    contextLost: boolean;
   } {
     return {
       phase: this.phase,
@@ -776,7 +965,106 @@ export class GameScene {
       charge: this.charge,
       calls: this.renderer.info.render.calls,
       triangles: this.renderer.info.render.triangles,
+      geometries: this.renderer.info.memory.geometries,
+      textures: this.renderer.info.memory.textures,
+      programs: this.renderer.info.programs?.length ?? 0,
+      contextLost: this.renderer.getContext().isContextLost(),
     };
+  }
+
+  /**
+   * Test hook: render one frame and report what the canvas actually holds, so a
+   * regression test can prove the harbour is still drawn (and not a white or
+   * blank canvas) far into a long flight.
+   */
+  sampleFrame(): FrameSample | null {
+    if (this.contextLost || this.renderer.getContext().isContextLost()) return null;
+    // A shared GPU can drop a frame now and then (the composited buffer is
+    // swapped out from under a read); a second read is the honest answer, while
+    // a canvas that is really blank or really white stays that way.
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const stats = this.readCanvas();
+      if (!stats) return null;
+      if (stats.mean > 0.5) return stats;
+    }
+    // Some headless drivers refuse to hand back a large drawing buffer; fall
+    // back to a small render target so the test still sees what the scene draws.
+    return this.readTarget();
+  }
+
+  private readCanvas(): FrameSample | null {
+    try {
+      this.renderer.render(this.scene, this.camera);
+    } catch {
+      return null;
+    }
+    const gl = this.renderer.getContext();
+    const canvas = this.renderer.domElement;
+    const width = canvas.width;
+    const height = canvas.height;
+    if (width === 0 || height === 0) return null;
+    const pixels = new Uint8Array(width * height * 4);
+    gl.readPixels(0, 0, width, height, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
+    return this.measure(pixels, width, height, "canvas");
+  }
+
+  private readTarget(): FrameSample | null {
+    const width = 96;
+    const height = 64;
+    if (!this.probeTarget) {
+      this.probeTarget = new THREE.WebGLRenderTarget(width, height, { depthBuffer: true, stencilBuffer: false });
+    }
+    const previous = this.renderer.getRenderTarget();
+    const pixels = new Uint8Array(width * height * 4);
+    try {
+      this.renderer.setRenderTarget(this.probeTarget);
+      this.renderer.render(this.scene, this.camera);
+      this.renderer.readRenderTargetPixels(this.probeTarget, 0, 0, width, height, pixels);
+    } catch {
+      return null;
+    } finally {
+      this.renderer.setRenderTarget(previous);
+    }
+    return this.measure(pixels, width, height, "target");
+  }
+
+  private measure(pixels: Uint8Array, width: number, height: number, source: "canvas" | "target"): FrameSample {
+    let total = 0;
+    let count = 0;
+    let white = 0;
+    const seen = new Set<number>();
+    for (let y = 0; y < height; y += 2) {
+      for (let x = 0; x < width; x += 2) {
+        const index = (y * width + x) * 4;
+        const luminance = (pixels[index] + pixels[index + 1] + pixels[index + 2]) / 3;
+        total += luminance;
+        count += 1;
+        if (luminance > 240) white += 1;
+        seen.add(((pixels[index] >> 3) << 10) | ((pixels[index + 1] >> 3) << 5) | (pixels[index + 2] >> 3));
+      }
+    }
+    return {
+      mean: total / Math.max(1, count),
+      white: white / Math.max(1, count),
+      colours: seen.size,
+      nan: this.hasNaN(),
+      source,
+    };
+  }
+
+  /** True when a transform that drives the view has gone non-finite. */
+  hasNaN(): boolean {
+    const flight = this.engine?.flight;
+    const values: number[] = [
+      ...this.camera.position.toArray(),
+      ...this.camera.matrixWorld.elements,
+      ...this.gliderGroup.position.toArray(),
+      this.gliderGroup.rotation.x,
+      this.gliderGroup.rotation.y,
+      this.gliderGroup.rotation.z,
+    ];
+    if (flight) values.push(flight.x, flight.y, flight.speed, flight.pitch, flight.bank);
+    return values.some((value) => !Number.isFinite(value));
   }
 
   /** Nudge the carousel of the daily course toward a landmark for tests. */

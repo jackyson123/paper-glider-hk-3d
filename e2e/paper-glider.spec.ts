@@ -26,6 +26,8 @@ const snapshot = (page: Page): Promise<Awaited<ReturnType<PaperGliderApi["snapsh
 const debug = (page: Page) => page.evaluate(() => (window as unknown as { __paperGlider?: PaperGliderApi }).__paperGlider?.debug?.() ?? null);
 const advance = (page: Page, seconds: number) =>
   page.evaluate((value) => (window as unknown as { __paperGlider?: PaperGliderApi }).__paperGlider?.advance?.(value), seconds);
+const sample = (page: Page) =>
+  page.evaluate(() => (window as unknown as { __paperGlider?: PaperGliderApi }).__paperGlider?.sample?.() ?? null);
 
 async function openGame(page: Page): Promise<void> {
   await page.goto("/", { waitUntil: "load" });
@@ -205,5 +207,181 @@ test.describe("Paper Glider HK 3D", () => {
     await expect(page.getByTestId("launch-prompt")).toBeVisible();
     const hudOverflow = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
     expect(hudOverflow).toBeLessThanOrEqual(2);
+  });
+
+  /**
+   * The regression this suite exists for: a phone showed a solid white canvas
+   * at 2288 m while the HUD kept counting. An endless course must recycle its
+   * props, so the GPU never sees a growing pile of geometries, and the frame
+   * must still hold a harbour five kilometres in.
+   *
+   * The autopilot holds altitude the way a player would, but a gull or a mast
+   * can still end a run, so the flight is retried until it reaches 5 km.
+   */
+  test("keeps drawing the harbour five kilometres into a flight", async ({ page }) => {
+    test.setTimeout(300_000);
+    const errors = collectErrors(page);
+    await openGame(page);
+    await page.getByTestId("start").click();
+    await expect(page.getByTestId("launch-prompt")).toBeVisible();
+    await expect.poll(async () => (await debug(page))?.phase, { timeout: 20_000 }).toBe("ready");
+
+    type Mark = {
+      distance: number;
+      altitude: number;
+      phase: string;
+      mean: number;
+      white: number;
+      colours: number;
+      nan: boolean;
+      calls: number;
+      geometries: number;
+      textures: number;
+      contextLost: boolean;
+      source: string;
+    };
+
+    const flyRun = async (): Promise<Mark[]> =>
+      page.evaluate(async () => {
+        const api = (window as unknown as { __paperGlider?: PaperGliderApi }).__paperGlider!;
+        const frame = () => new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+        const out: Mark[] = [];
+        if (api.snapshot()?.phase !== "ready") return out;
+        api.launch(0.9);
+        let target = 2500;
+        let lastAltitude = api.snapshot()?.altitude ?? 23;
+        for (let i = 0; i < 30_000; i += 1) {
+          const state = api.snapshot();
+          if (!state || state.phase !== "flying") break;
+          // Fly-by-wire: hold a cruise height with a rate controller.
+          const climb = (state.altitude - lastAltitude) * 30;
+          const wanted = Math.max(-2, Math.min(2, (45.6 - state.altitude) * 0.6));
+          lastAltitude = state.altitude;
+          api.setKey("ArrowUp", climb < wanted - 0.2 && state.speed > 13);
+          api.setKey("ArrowDown", climb > wanted + 0.2);
+          api.advance(1 / 30);
+          if (state.distance >= target && i % 12 === 0) {
+            await frame();
+            const view = api.sample();
+            const drewSomething = Boolean(view && view.mean > 0.5);
+            // A busy headless GPU can refuse a read; give it a few hundred
+            // metres before recording a frame that looks empty.
+            if (drewSomething || state.distance >= target + 300) {
+              const info = api.debug()!;
+              out.push({
+                distance: Math.round(state.distance),
+                altitude: Math.round(state.altitude * 10) / 10,
+                phase: state.phase,
+                mean: view?.mean ?? -1,
+                white: view?.white ?? 1,
+                colours: view?.colours ?? 0,
+                nan: view?.nan ?? true,
+                calls: info.calls,
+                geometries: info.geometries,
+                textures: info.textures,
+                contextLost: info.contextLost,
+                source: view?.source ?? "none",
+              });
+              target += 2500;
+            }
+          }
+          if (state.distance >= 5200) break;
+        }
+        return out;
+      });
+
+    const marks: Mark[] = [];
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      if (attempt > 0) {
+        await page.getByTestId("again").click();
+        await expect.poll(async () => (await debug(page))?.phase, { timeout: 20_000 }).toBe("ready");
+      }
+      const run = await flyRun();
+      marks.push(...run);
+      if ((marks[marks.length - 1]?.distance ?? 0) >= 5000) break;
+      // Only a finished run can be restarted; a long slow run just stops here.
+      if ((await debug(page))?.phase !== "over") break;
+    }
+
+    expect(marks.length).toBeGreaterThanOrEqual(2);
+    expect(marks[marks.length - 1].distance).toBeGreaterThanOrEqual(5000);
+    for (const mark of marks) {
+      expect(mark.phase, `phase at ${mark.distance} m`).toBe("flying");
+      expect(mark.contextLost, `context at ${mark.distance} m`).toBe(false);
+      expect(mark.nan, `NaN at ${mark.distance} m`).toBe(false);
+      expect(mark.mean, `mean luminance at ${mark.distance} m`).toBeGreaterThan(10);
+      expect(mark.white, `white share at ${mark.distance} m`).toBeLessThan(0.4);
+      expect(mark.colours, `distinct colours at ${mark.distance} m`).toBeGreaterThan(40);
+      expect(mark.calls, `draw calls at ${mark.distance} m`).toBeGreaterThan(30);
+      expect(mark.geometries, `geometries at ${mark.distance} m`).toBeLessThan(2600);
+    }
+    // Recycled props: five km of flying must not leave a trail of geometries.
+    const first = marks[0];
+    const last = marks[marks.length - 1];
+    expect(last.geometries - first.geometries).toBeLessThan(250);
+    expect(last.textures).toBeLessThan(80);
+    expect(errors).toEqual([]);
+    // Evidence only: a headless compositor may refuse to capture a fast frame.
+    await page
+      .screenshot({ path: test.info().outputPath("five-kilometres.png"), timeout: 15_000 })
+      .catch(() => undefined);
+  });
+
+  test("keeps flying when the GPU drops the WebGL context", async ({ page }) => {
+    test.setTimeout(180_000);
+    const errors = collectErrors(page);
+    await openGame(page);
+    await launch(page);
+    await advance(page, 3);
+    // A single headless GPU can be busy for a moment; wait for a readable frame.
+    await expect.poll(async () => (await sample(page))?.colours ?? 0, { timeout: 45_000 }).toBeGreaterThan(40);
+    const before = await sample(page);
+    expect(before!.white).toBeLessThan(0.4);
+
+    const lost = await page.evaluate(() => {
+      const canvas = document.querySelector("[data-testid='stage'] canvas") as HTMLCanvasElement;
+      const gl = canvas.getContext("webgl2") as WebGL2RenderingContext | null;
+      const extension = gl?.getExtension("WEBGL_lose_context");
+      if (!extension) return false;
+      (window as unknown as { __restoreWebgl?: () => void }).__restoreWebgl = () => extension.restoreContext();
+      extension.loseContext();
+      return gl?.isContextLost() ?? false;
+    });
+    expect(lost).toBe(true);
+
+    await page.evaluate(() => (window as unknown as { __restoreWebgl?: () => void }).__restoreWebgl?.());
+    await expect.poll(async () => (await sample(page))?.colours ?? 0, { timeout: 45_000 }).toBeGreaterThan(40);
+    const after = await sample(page);
+    expect(after!.white).toBeLessThan(0.4);
+    expect(after!.nan).toBe(false);
+    expect((await debug(page))!.contextLost).toBe(false);
+    await advance(page, 2);
+    expect((await sample(page))!.colours).toBeGreaterThan(40);
+    expect(errors).toEqual([]);
+  });
+
+  test("rebuilds the renderer when the context never comes back", async ({ page }) => {
+    test.setTimeout(180_000);
+    const errors = collectErrors(page);
+    await openGame(page);
+    await launch(page);
+    await advance(page, 2);
+
+    const lost = await page.evaluate(() => {
+      const canvas = document.querySelector("[data-testid='stage'] canvas") as HTMLCanvasElement;
+      const gl = canvas.getContext("webgl2") as WebGL2RenderingContext | null;
+      gl?.getExtension("WEBGL_lose_context")?.loseContext();
+      return gl?.isContextLost() ?? false;
+    });
+    expect(lost).toBe(true);
+    expect(await sample(page)).toBeNull();
+
+    // The browser never fires 'webglcontextrestored' after a real GPU reset:
+    // the scene is expected to build a fresh renderer on its own.
+    await expect.poll(async () => (await sample(page))?.colours ?? 0, { timeout: 45_000 }).toBeGreaterThan(40);
+    const view = await sample(page);
+    expect(view!.white).toBeLessThan(0.4);
+    expect((await debug(page))!.contextLost).toBe(false);
+    expect(errors).toEqual([]);
   });
 });
